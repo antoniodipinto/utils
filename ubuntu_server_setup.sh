@@ -56,8 +56,8 @@ ask_step() {
   local step_num=$1
   local description=$2
 
-  echo "Press 's' to skip, 'q' to quit. Auto-continue in 3 seconds..."
-  read -r -t 3 -n 1 ans || ans=""
+  echo "Press 's' to skip, 'q' to quit. Auto-continue in 5 seconds..."
+  read -r -t 5 -n 1 ans || ans=""
   echo  # newline
   ans=${ans,,}
 
@@ -232,6 +232,10 @@ step_7_blocklist_script_and_cron() {
 LOG_FILE="/var/log/server-setup.log"
 TMP_FILE=$(mktemp)
 
+# Tuned for ~100k IPs – adjust if needed
+CHUNK_SIZE=2000        # how many IPs per nft call
+SLEEP_SECONDS=0.1      # pause between chunks
+
 echo "===== Updating nftables IP blocklist: $(date) =====" >>"$LOG_FILE"
 
 # Download IP list
@@ -262,15 +266,8 @@ if ! nft list chain inet blockfilter input 2>/dev/null | grep -q "ip saddr @bloc
   nft add rule inet blockfilter input ip saddr @blocklist drop
 fi
 
-# Throttled load into the set: chunks + sleep
-CHUNK_SIZE=500          # how many IPs per nft call
-SLEEP_SECONDS=0.5       # pause between chunks
-
 # Flush existing content once
-if ! nft -f - >>"$LOG_FILE" 2>&1 <<'EONFT'
-flush set inet blockfilter blocklist
-EONFT
-then
+if ! nft flush set inet blockfilter blocklist >>"$LOG_FILE" 2>&1; then
   echo "Failed to flush nftables blocklist set." >>"$LOG_FILE"
   rm -f "$TMP_FILE"
   exit 1
@@ -317,6 +314,12 @@ if [ "$count" -gt 0 ]; then
 fi
 
 rm -f "$TMP_FILE" "$BATCH_FILE"
+
+# Persist rules so they survive reboot
+if ! nft list ruleset > /etc/nftables.conf 2>>"$LOG_FILE"; then
+  echo "Failed to save nftables ruleset to /etc/nftables.conf" >>"$LOG_FILE"
+fi
+
 echo "===== Finished updating nftables IP blocklist: $(date) =====" >>"$LOG_FILE"
 EOF
 
@@ -360,6 +363,7 @@ EOF
 ensure_root
 
 # Setup log file
+mkdir -p /var/log
 touch "$LOG_FILE"
 echo "===== Run at $(date) =====" >>"$LOG_FILE"
 
