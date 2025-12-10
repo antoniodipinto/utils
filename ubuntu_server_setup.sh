@@ -111,20 +111,6 @@ run_step() {
   echo "✅ Step $step_num completed."
 }
 
-run_initial_blocklist() {
-  if [ ! -x "$BLOCKLIST_SCRIPT" ]; then
-    echo "Blocklist script $BLOCKLIST_SCRIPT not found or not executable. Skipping initial blocklist apply."
-    return 0
-  fi
-
-  echo
-  echo "Kicking off initial nftables IP blocklist apply in background..."
-  echo "Kicking off initial nftables IP blocklist apply in background... $(date)" >>"$LOG_FILE"
-
-  # Run in background so installer doesn't appear stuck
-  nohup "$BLOCKLIST_SCRIPT" >>"$LOG_FILE" 2>&1 &
-  echo "Initial blocklist script started as background job. Check $LOG_FILE for progress."
-}
 
 ################################
 # Step functions
@@ -221,119 +207,20 @@ findtime = 600
 bantime  = 3600
 EOF
 
+ cat >/etc/fail2ban/jail.d/recidive.local <<EOF
+[recidive]
+enabled  = true
+logpath  = /var/log/fail2ban.log
+bantime  = 1w
+findtime = 1d
+maxretry = 5
+EOF
+
   run_cmd systemctl enable fail2ban || return 1
   run_cmd systemctl restart fail2ban || return 1
 }
 
-step_7_blocklist_script_and_cron() {
-  cat >"$BLOCKLIST_SCRIPT" <<'EOF'
-#!/bin/bash
-
-LOG_FILE="/var/log/server-setup.log"
-TMP_FILE=$(mktemp)
-
-# Tuned for ~100k IPs – adjust if needed
-CHUNK_SIZE=2000        # how many IPs per nft call
-SLEEP_SECONDS=0.1      # pause between chunks
-
-echo "===== Updating nftables IP blocklist: $(date) =====" >>"$LOG_FILE"
-
-# Download IP list
-wget -q -O "$TMP_FILE" \
-  https://raw.githubusercontent.com/bitwire-it/ipblocklist/refs/heads/main/ip-list.txt
-
-if [ ! -s "$TMP_FILE" ]; then
-  echo "IP list is empty or download failed." >>"$LOG_FILE"
-  rm -f "$TMP_FILE"
-  exit 1
-fi
-
-# Ensure table and set exist
-# table: inet blockfilter
-# set:   blocklist (IPv4 addresses)
-nft list table inet blockfilter >/dev/null 2>&1 || nft add table inet blockfilter
-
-nft list set inet blockfilter blocklist >/dev/null 2>&1 || \
-  nft add set inet blockfilter blocklist '{ type ipv4_addr; flags interval; }'
-
-# Ensure input chain exists with early hook
-# (priority -100 so it runs before other input chains)
-nft list chain inet blockfilter input >/dev/null 2>&1 || \
-  nft add chain inet blockfilter input '{ type filter hook input priority -100; policy accept; }'
-
-# Ensure a rule to drop IPs in the set exists
-if ! nft list chain inet blockfilter input 2>/dev/null | grep -q "ip saddr @blocklist drop"; then
-  nft add rule inet blockfilter input ip saddr @blocklist drop
-fi
-
-# Flush existing content once
-if ! nft flush set inet blockfilter blocklist >>"$LOG_FILE" 2>&1; then
-  echo "Failed to flush nftables blocklist set." >>"$LOG_FILE"
-  rm -f "$TMP_FILE"
-  exit 1
-fi
-
-BATCH_FILE=$(mktemp)
-: >"$BATCH_FILE"
-count=0
-
-# Filter list: no empty lines, no comments
-grep -Ev '^\s*($|#)' "$TMP_FILE" | while read -r ip; do
-  # Basic IPv4 / IPv4-with-CIDR sanity check
-  case "$ip" in
-    [0-9]*.[0-9]*.[0-9]*.[0-9]*|[0-9]*.[0-9]*.[0-9]*.[0-9]*/[0-9]*)
-      echo "add element inet blockfilter blocklist { $ip }" >>"$BATCH_FILE"
-      count=$((count + 1))
-      ;;
-    *)
-      # skip anything else
-      continue
-      ;;
-  esac
-
-  if [ "$count" -ge "$CHUNK_SIZE" ]; then
-    # Apply this chunk
-    if ! nft -f "$BATCH_FILE" >>"$LOG_FILE" 2>&1; then
-      echo "Failed to apply nftables chunk." >>"$LOG_FILE"
-      rm -f "$TMP_FILE" "$BATCH_FILE"
-      exit 1
-    fi
-    : >"$BATCH_FILE"
-    count=0
-    sleep "$SLEEP_SECONDS"
-  fi
-done
-
-# Apply any remaining commands in the batch
-if [ "$count" -gt 0 ]; then
-  if ! nft -f "$BATCH_FILE" >>"$LOG_FILE" 2>&1; then
-    echo "Failed to apply final nftables chunk." >>"$LOG_FILE"
-    rm -f "$TMP_FILE" "$BATCH_FILE"
-    exit 1
-  fi
-fi
-
-rm -f "$TMP_FILE" "$BATCH_FILE"
-
-# Persist rules so they survive reboot
-if ! nft list ruleset > /etc/nftables.conf 2>>"$LOG_FILE"; then
-  echo "Failed to save nftables ruleset to /etc/nftables.conf" >>"$LOG_FILE"
-fi
-
-echo "===== Finished updating nftables IP blocklist: $(date) =====" >>"$LOG_FILE"
-EOF
-
-  chmod +x "$BLOCKLIST_SCRIPT"
-
-  cat >/etc/cron.weekly/fail2ban-ipblocklist <<EOF
-#!/bin/bash
-$BLOCKLIST_SCRIPT
-EOF
-
-  chmod +x /etc/cron.weekly/fail2ban-ipblocklist
-}
-
-step_8_weekly_system_upgrade() {
+step_7_weekly_system_upgrade() {
   cat >/usr/local/bin/weekly-system-upgrade.sh <<'EOF'
 #!/bin/bash
 LOG_FILE="/var/log/server-setup.log"
@@ -387,14 +274,11 @@ run_step 3 "Install base packages (incl. nftables)" step_3_base_packages
 run_step 4 "Install Docker (official repo)"         step_4_install_docker
 run_step 5 "Configure UFW firewall"                 step_5_configure_ufw
 run_step 6 "Configure Fail2Ban (Nginx + SSH)"       step_6_configure_fail2ban
-run_step 7 "nftables IP blocklist script + cron"    step_7_blocklist_script_and_cron
 run_step 8 "Weekly apt update/upgrade cron"         step_8_weekly_system_upgrade
 
 echo
 echo "All setup steps completed successfully."
 
-# Start initial blocklist in background
-run_initial_blocklist
 
 # Cleanup state file after full success
 rm -f "$STATE_FILE"
