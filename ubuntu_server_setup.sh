@@ -274,7 +274,7 @@ run_step 3 "Install base packages (incl. nftables)" step_3_base_packages
 run_step 4 "Install Docker (official repo)"         step_4_install_docker
 run_step 5 "Configure UFW firewall"                 step_5_configure_ufw
 run_step 6 "Configure Fail2Ban (Nginx + SSH)"       step_6_configure_fail2ban
-run_step 8 "Weekly apt update/upgrade cron"         step_8_weekly_system_upgrade
+run_step 7 "Weekly apt update/upgrade cron"         step_7_weekly_system_upgrade
 
 echo
 echo "All setup steps completed successfully."
